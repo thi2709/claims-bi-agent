@@ -1,0 +1,7 @@
+{
+  "questions": 28,
+  "passed": 28,
+  "mode": "agent",
+  "database": "claims.duckdb",
+  "failures": []
+}

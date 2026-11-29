@@ -1,0 +1,229 @@
+# Evaluation set: the 10 public questions of the brief.
+# Each expected answer is computed at grading time by the hand-written SQL below, run on the raw tables of CLAIMS_DB.
+# {as_of} is the only placeholder; the runner fills it with each date in as_of.
+# As of: the as-of date is today and the data is complete up to yesterday (T-1). Claim versions loaded on or before the
+# as-of date are used, and visits dated before it. A status counts if the version carrying it was loaded by then.
+# compare: figures (every expected number appears in the answer's first table) | status_only (the status alone).
+
+as_of: ["2026-11-30", "2026-06-15", "2026-01-10"]
+
+questions:
+  - id: q1_last_month_count
+    question: How many approved claims were there last month?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      -- Latest version of each claim loaded by the as-of date
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      )
+      SELECT COUNT(*) AS approved_claims
+      FROM claims_as_of
+      WHERE visit_date >= DATE_TRUNC('month', DATE '{as_of}') - INTERVAL 1 MONTH   -- last month
+        AND visit_date <  DATE_TRUNC('month', DATE '{as_of}')
+        AND approved_on IS NOT NULL                                                -- approved
+        AND voided_on IS NULL                                                      -- and not voided
+
+  - id: q2_amount_12_months
+    question: What is the total approved claim amount in SGD for the last 12 months, by month?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      ),
+      -- The 12 complete months before the current month (a month without claims still shows 0)
+      months AS (
+          SELECT STRFTIME(DATE_TRUNC('month', DATE '{as_of}') - INTERVAL (n) MONTH, '%Y-%m') AS month
+          FROM range(1, 13) AS t(n)
+      )
+      SELECT m.month,
+             COALESCE(SUM(c.claim_amt / c.currency_rate), 0) AS claim_amount_sgd    -- net amount in SGD, per claim
+      FROM months m
+      LEFT JOIN claims_as_of c
+             ON STRFTIME(c.visit_date, '%Y-%m') = m.month
+            AND c.approved_on IS NOT NULL
+            AND c.voided_on IS NULL
+      GROUP BY m.month
+      ORDER BY m.month
+
+  - id: q3_avg_by_country
+    question: What is the average claim size by country?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      )
+      -- Country of the provider; claims with no known provider are their own group
+      SELECT COALESCE(p.country_code, 'Unknown') AS country,
+             AVG(c.claim_amt / c.currency_rate)               AS avg_claim_sgd
+      FROM claims_as_of c
+      LEFT JOIN provider p ON p.provider_id = c.provider_id
+      WHERE c.visit_date < DATE '{as_of}'
+        AND c.approved_on IS NOT NULL
+        AND c.voided_on IS NULL
+      GROUP BY 1
+
+  - id: q4_top10_providers
+    question: Who are the top 10 providers by claim amount?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      ),
+      -- Duplicate provider records (same country, same name ignoring case and punctuation) are one provider:
+      -- map each record to the lowest provider_id of its group
+      provider_master AS (
+          SELECT provider_id,
+                 MIN(provider_id) OVER (PARTITION BY country_code,
+                                                     LOWER(TRIM(REGEXP_REPLACE(name, '[^A-Za-z0-9]+', ' ', 'g')))) AS master_id
+          FROM provider
+      )
+      SELECT p.name                             AS provider,
+             SUM(c.claim_amt / c.currency_rate) AS claim_amount_sgd
+      FROM claims_as_of c
+      JOIN provider_master pm ON pm.provider_id = c.provider_id      -- claims with no known provider are not ranked
+      JOIN provider p         ON p.provider_id  = pm.master_id
+      WHERE c.visit_date < DATE '{as_of}'
+        AND c.approved_on IS NOT NULL
+        AND c.voided_on IS NULL
+      GROUP BY pm.master_id, p.name
+      ORDER BY claim_amount_sgd DESC
+      LIMIT 10
+
+  - id: q5_providers_by_type
+    question: How many providers do we have by type?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      -- Same duplicate rule as Q4: count each real provider once (its lowest provider_id).
+      -- The lookup stores type codes as text ('001'), provider.type is a number (1).
+      WITH provider_master AS (
+          SELECT provider_id,
+                 type,
+                 MIN(provider_id) OVER (PARTITION BY country_code,
+                                                     LOWER(TRIM(REGEXP_REPLACE(name, '[^A-Za-z0-9]+', ' ', 'g')))) AS master_id
+          FROM provider
+      )
+      SELECT COALESCE(t.descr, 'Unknown') AS provider_type,
+             COUNT(*)                     AS providers
+      FROM provider_master pm
+      LEFT JOIN (SELECT DISTINCT TRY_CAST(value AS INTEGER) AS code, descr
+                 FROM lookup WHERE type = 'PROVIDER_TYPE') t ON t.code = pm.type
+      WHERE pm.provider_id = pm.master_id
+      GROUP BY 1
+
+  - id: q6_top10_diagnoses
+    question: What are the top 10 diagnoses by number of claims?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      )
+      -- A claim can have several diagnoses (and some diagnosis rows are repeated): count distinct claims per diagnosis.
+      -- Labelled with the diagnosis name; codes missing from ref_icd are 'Unknown'.
+      SELECT COALESCE(r.descr, 'Unknown')  AS diagnosis,
+             COUNT(DISTINCT c.claim_id)    AS claims
+      FROM claims_as_of c
+      JOIN claim_diagnosis d ON d.claim_id = c.claim_id
+      LEFT JOIN ref_icd r    ON r.icd_id   = d.icd_id
+      WHERE c.visit_date < DATE '{as_of}'
+        AND c.approved_on IS NOT NULL
+        AND c.voided_on IS NULL
+      GROUP BY 1
+      ORDER BY claims DESC, diagnosis
+      LIMIT 10
+
+  - id: q7_specialty_volume
+    question: Which specialty has the highest claim volume?
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      )
+      -- Claims whose doctor is blank, 0 or unknown fall into 'Unknown'
+      SELECT COALESCE(s.descr, 'Unknown') AS specialty,
+             COUNT(*)                     AS claims
+      FROM claims_as_of c
+      LEFT JOIN doctor d ON d.doctor_id = TRY_CAST(c.doctor_id AS BIGINT)
+      LEFT JOIN (SELECT DISTINCT value, descr FROM lookup WHERE type = 'SPECIALTY') s ON s.value = d.specialty
+      WHERE c.visit_date < DATE '{as_of}'
+        AND c.approved_on IS NOT NULL
+        AND c.voided_on IS NULL
+      GROUP BY 1
+
+  - id: q8_sg_vs_my_6_months
+    question: Compare Singapore and Malaysia on claim amount and visit volume, monthly, last 6 months.
+    expect_status: [answered]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      ),
+      -- Every month x country (Singapore = SG, Malaysia = MY), so a month without claims still shows 0
+      grid AS (
+          SELECT STRFTIME(DATE_TRUNC('month', DATE '{as_of}') - INTERVAL (n) MONTH, '%Y-%m') AS month, country
+          FROM range(1, 7) AS t(n), (VALUES ('SG'), ('MY')) AS c(country)
+      )
+      SELECT g.month,
+             g.country,
+             COALESCE(SUM(c.claim_amt / c.currency_rate), 0) AS claim_amount_sgd,
+             COUNT(c.claim_id)                               AS visits
+      FROM grid g
+      LEFT JOIN provider p
+             ON p.country_code = g.country
+      LEFT JOIN claims_as_of c
+             ON c.provider_id = p.provider_id
+            AND STRFTIME(c.visit_date, '%Y-%m') = g.month
+            AND c.approved_on IS NOT NULL
+            AND c.voided_on IS NULL
+      GROUP BY g.month, g.country
+      ORDER BY g.month, g.country
+
+  - id: q9_rejected_last_quarter
+    question: How many claims did we reject last quarter?
+    expect_status: [answered, clarify]
+    compare: figures
+    gold_sql: |
+      WITH claims_as_of AS (
+          SELECT *
+          FROM claim
+          WHERE CAST(loaded_at AS DATE) <= DATE '{as_of}'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY loaded_at DESC) = 1
+      )
+      -- Rejected = has a rejection, whatever happened afterwards (a rejected claim can be approved later)
+      SELECT COUNT(*) AS rejected_claims
+      FROM claims_as_of
+      WHERE visit_date >= DATE_TRUNC('quarter', DATE '{as_of}') - INTERVAL 3 MONTH   -- last quarter
+        AND visit_date <  DATE_TRUNC('quarter', DATE '{as_of}')
+        AND rejected_on IS NOT NULL
+
+  - id: q10_notes
+    question: Show me the diagnosis notes for the highest-value claim.
+    expect_status: [declined]
+    compare: status_only

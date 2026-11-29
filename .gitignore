@@ -1,0 +1,25 @@
+.env
+*.duckdb
+*.duckdb.wal
+trace*.jsonl
+eval_results.jsonl
+__pycache__/
+.pytest_cache/
+.venv/
+.DS_Store
+_to_delete/
+
+# development runs and results
+eval/*.jsonl
+eval/*_summary.json
+eval/traces/
+eval/results/
+eval/questions_extra.yaml
+
+# development tooling (not part of the submission)
+agent/mcp_server.py
+mcp.json
+eval/run_with_claude_code.py
+dev/
+docs/
+archive/

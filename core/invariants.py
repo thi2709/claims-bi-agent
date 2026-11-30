@@ -12,7 +12,6 @@ from core.periods import _months
 from core.sqlscan import amount_uses, parse, scan, top_ctes
 from core.timecheck import check_dates
 
-ADDITIVE = {"sum", "count"}
 TOTAL_LABEL = re.compile(r"^\s*(grand\s+)?(total|all|overall|sum)\s*$", re.I)
 TREATMENTS = {"applied", "excluded", "accepted", "not_applicable"}
 SHAPES = {"scalar", "breakdown", "top_n", "series", "comparison"}
@@ -20,10 +19,6 @@ SHAPES = {"scalar", "breakdown", "top_n", "series", "comparison"}
 
 def _close(a, b):
     return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=0.01)
-
-
-def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def amount_columns():
@@ -34,10 +29,6 @@ def amount_columns():
                 amounts.add(c)
                 rates.add(m["rate"].split(".")[-1])
     return amounts, rates
-
-
-def event_tables():
-    return {t for t, m in TABLES.items() if any(c.get("type") == "event_date" for c in m["columns"].values())}
 
 
 def _is_num(v):

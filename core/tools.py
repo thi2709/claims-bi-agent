@@ -3,16 +3,14 @@
 One Toolbox per question: it owns the connection, the as-of date, executed queries, profiled columns, checked
 relationships, data-quality findings and the final answer. Every call and result is appended to TRACE_FILE.
 """
-import bisect
 import json
-import numbers
 
 from contract import to_json, trace
 from core import db, invariants
 from core.figures import unreported
 from core.dictionary import BUSINESS_NOTES, NOT_IN_DATABASE, REFERENCES, TABLES
 from core.periods import KINDS, resolve_period
-from core.profiling import Findings, audit_table, check_relationship, intended_references
+from core.profiling import Findings, audit_table, check_relationship
 from core.sql_tool import Session
 from core.timecheck import check_dates, load_columns
 
@@ -21,8 +19,7 @@ DISPLAY_ROWS = 200
 _DQ_ITEM = {"type": "object", "properties": {
     "finding_id": {"type": "string"},
     "treatment": {"type": "string", "enum": sorted(invariants.TREATMENTS)},
-    "how": {"type": "string", "description": "how the query handles it, or why it does not affect this answer"},
-    "disclosure": {"type": "string", "description": "one sentence for the business reader if it affects the figures"}},
+    "how": {"type": "string", "description": "how the query handles it, or why it does not affect this answer"}},
     "required": ["finding_id", "treatment", "how"]}
 
 _SUPPORTING = {"type": "array", "description": "other tables you report figures from: [{\"query_id\": \"q2\", ...}]",
@@ -30,6 +27,14 @@ _SUPPORTING = {"type": "array", "description": "other tables you report figures 
                    "query_id": {"type": "string"}, "title": {"type": "string"},
                    "purpose": {"type": "string", "enum": ["alternative_reading", "context", "reconciliation"]}},
                    "required": ["query_id"]}}
+
+_ASSUMPTIONS = {"type": "array", "items": {"type": "string"},
+                "description": "one sentence per decision that could change the figures: the definition used, the time "
+                               "window, a data treatment, the reading chosen. Business words (no SQL, no column names), "
+                               "no repeats. Empty only if nothing was assumed."}
+_ANSWER_GUIDE = ("Lead with the figure and what it covers. Plain business words, no SQL or column names. Every number "
+                 "must be in the tables. Mention a data treatment only if it changes the figures. Don't repeat the "
+                 "assumptions in the answer; they are returned in their own field.")
 
 TOOL_SPECS = [
     {"name": "get_schema",
@@ -68,14 +73,14 @@ TOOL_SPECS = [
                     "files and diagnosis_note are rejected.",
      "input_schema": {"type": "object", "properties": {
          "sql": {"type": "string"}, "purpose": {"type": "string"}}, "required": ["sql"]}},
-    {"name": "submit_answer",
-     "description": "Finish with figures (answered, or clarify that shows its readings in a main table). main_table = the "
-                    "query_id of your final query, which must define a CTE `base`: the analysed population, one row per "
-                    "base_key value, keeping the event date. The code checks the analysis and returns every problem at once. "
-                    "Every number written in answer must also be in a table (main_table or supporting_tables).",
+    {"name": "submit_analysis",
+     "description": "Step 1 of finishing with figures (answered, or clarify that shows its readings in a main table). "
+                    "main_table = the query_id of your final query, which must define a CTE `base`: the analysed "
+                    "population, one row per base_key value, keeping the event date. The code checks the analysis and "
+                    "returns every problem at once. When it is accepted you get back the final tables and assumptions; "
+                    "then write the answer from them with write_answer.",
      "input_schema": {"type": "object", "properties": {
          "status": {"type": "string", "enum": ["answered", "clarify"]},
-         "answer": {"type": "string", "description": "the reply a business user reads; for clarify, your question with the readings"},
          "main_table": {"type": "object", "description": "e.g. {\"query_id\": \"q3\"}; optional columns (subset) and limit",
                         "properties": {"query_id": {"type": "string"},
                                        "columns": {"type": "array", "items": {"type": "string"}},
@@ -84,29 +89,32 @@ TOOL_SPECS = [
          "base_key": {"type": "array", "items": {"type": "string"},
                       "description": "column name(s) of base whose values are unique in base, one per row (not the columns "
                                      "of the final result), e.g. [\"claim_id\"]. Column names only."},
-         "shape": {"type": "object", "description": "e.g. {\"kind\": \"top_n\", \"n\": 10}",
+         "shape": {"type": "object",
+                   "description": "the kind of answer. scalar: one number, one row. breakdown: one row per group. top_n: "
+                                  "the N ranked members, plus an optional 'Unknown' row after them. series: one row per "
+                                  "period of the window. comparison: one row per period and entity (e.g. month x country).",
                    "properties": {"kind": {"type": "string", "enum": sorted(invariants.SHAPES)},
                                   "n": {"type": "integer", "description": "for top_n"},
                                   "group_by": {"type": "array", "items": {"type": "string"},
                                                "description": "optional: label columns, if not obvious"}},
                    "required": ["kind"]},
-         "parts": {"type": "array", "description": "how you read the question, one entry per part; becomes the assumptions",
-                   "items": {"type": "object", "properties": {
-                       "part": {"type": "string", "enum": ["measure", "population", "time", "breakdown", "unit", "entity", "shape"]},
-                       "value": {"type": "string"},
-                       "source": {"type": "string", "enum": ["stated", "convention", "assumed", "ambiguous"]},
-                       "note": {"type": "string"}},
-                       "required": ["part", "value", "source"]}},
+         "time": {"type": "object", "description": "the time window, as returned by resolve_period: {\"start\": ..., "
+                                                   "\"end_exclusive\": ...}. No window in the question: "
+                                                   "resolve_period(kind='all_time').",
+                  "properties": {"start": {"type": ["string", "null"]}, "end_exclusive": {"type": "string"}},
+                  "required": ["end_exclusive"]},
          "dq_log": {"type": "array", "description": "a decision for every finding on the tables and columns you used ([] if none)",
                     "items": _DQ_ITEM},
-         "time": {"type": "object", "description": "{\"start\": ..., \"end_exclusive\": ...} as returned by resolve_period; omit "
-                                                   "for all data up to the as-of date",
-                  "properties": {"start": {"type": ["string", "null"]}, "end_exclusive": {"type": "string"}}},
+         "assumptions": _ASSUMPTIONS,
          "unit": {"type": "string", "description": "SGD (default), another currency, or 'local'"},
          "overlapping_groups": {"type": "boolean", "description": "true when one row of base can count in several groups"},
-         "supporting_tables": _SUPPORTING,
-         "assumptions": {"type": "array", "items": {"type": "string"}, "description": "anything else you assumed"}},
-         "required": ["status", "answer", "main_table", "base_key", "shape", "parts", "dq_log"]}},
+         "supporting_tables": _SUPPORTING},
+         "required": ["status", "main_table", "base_key", "shape", "time", "dq_log", "assumptions"]}},
+    {"name": "write_answer",
+     "description": "Step 2 of finishing with figures: the reply a business user reads, written from the tables and "
+                    "assumptions that submit_analysis returned. " + _ANSWER_GUIDE + " For clarify: your question, with "
+                    "the readings and their figures.",
+     "input_schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}},
     {"name": "submit_no_answer",
      "description": "Finish without a main table: declined (a write, or the protected diagnosis notes), unanswerable (the data "
                     "cannot answer it; offer the closest answerable question), or clarify (your question in answer). Every "
@@ -115,17 +123,13 @@ TOOL_SPECS = [
          "status": {"type": "string", "enum": ["clarify", "declined", "unanswerable"]},
          "answer": {"type": "string", "description": "the reply a business user reads"},
          "supporting_tables": _SUPPORTING,
-         "assumptions": {"type": "array", "items": {"type": "string"}}},
+         "assumptions": _ASSUMPTIONS},
          "required": ["status", "answer"]}},
 ]
 
 
 def _jsonable(v):
     return json.loads(to_json(v))
-
-
-def _clean(f):
-    return {k: v for k, v in f.items() if not k.startswith("_")}
 
 
 class Toolbox:
@@ -139,6 +143,7 @@ class Toolbox:
         self.profiled = set()
         self.audited = set()
         self.relationships = []
+        self.pending = None                   # an accepted analysis waiting for write_answer
         self.final = None
 
     def call(self, name: str, args: dict) -> dict:
@@ -147,7 +152,8 @@ class Toolbox:
         try:
             fn = {"get_schema": self.get_schema, "audit": self.audit, "check_relationship": self.check_relationship,
                   "resolve_period": self.resolve_period, "run_sql": self.run_sql,
-                  "submit_answer": self.submit_answer, "submit_no_answer": self.submit_no_answer}.get(name)
+                  "submit_analysis": self.submit_analysis, "write_answer": self.write_answer,
+                  "submit_no_answer": self.submit_no_answer}.get(name)
             result = fn(**args) if fn else {"error": f"unknown tool {name}"}
         except TypeError as e:
             result = {"error": f"bad arguments for {name}: {e}"}
@@ -249,49 +255,83 @@ class Toolbox:
             out["note"] = "; ".join(notes)
         return out
 
-    def submit_answer(self, status, answer, main_table=None, base_key=None, shape=None, parts=None, dq_log=None,
-                      time=None, unit=None, overlapping_groups=None, supporting_tables=None, assumptions=None) -> dict:
-        given = {"main_table": main_table, "base_key": base_key, "shape": shape, "parts": parts, "dq_log": dq_log}
-        missing = [k for k, v in given.items() if v is None or (k != "dq_log" and not v)]
+    def submit_analysis(self, status, main_table=None, base_key=None, shape=None, time=None, dq_log=None,
+                        assumptions=None, unit=None, overlapping_groups=None, supporting_tables=None) -> dict:
         if status not in ("answered", "clarify"):
-            return {"ok": False, "errors": ["submit_answer takes status answered or clarify; use submit_no_answer for "
+            return {"ok": False, "errors": ["submit_analysis takes status answered or clarify; use submit_no_answer for "
                                             "declined or unanswerable"]}
+        given = {"main_table": main_table, "base_key": base_key, "shape": shape, "time": time, "dq_log": dq_log,
+                 "assumptions": assumptions}
+        missing = [k for k, v in given.items() if v is None or (k not in ("dq_log", "assumptions") and not v)]
         if missing:
-            return {"ok": False, "errors": [f"submit_answer needs {missing}" + self._hint(missing)]}
+            return {"ok": False, "errors": [f"submit_analysis needs {missing}" + self._hint(missing)]}
+        errors = self._check_assumptions(assumptions)
+        dq = {e["finding_id"]: e for e in dq_log if isinstance(e, dict) and e.get("finding_id")}
+        if not assumptions and any(e.get("treatment") in ("applied", "excluded") for e in dq.values()):
+            errors.append("assumptions is empty, but dq_log applies or excludes something: state each treatment that "
+                          "changes the figures")
+        qid = main_table.get("query_id")
+        q = self.queries.get(qid)
+        if not q or not q["ok"]:
+            return {"ok": False, "errors": [f"main_table.query_id {qid!r} is not a successful query"]}
+        cols, rows, sql = self._select(q, main_table.get("columns"), main_table.get("limit"))
+        if isinstance(cols, str):
+            return {"ok": False, "errors": [cols]}
+        _, all_rows, _ = self._select(q, main_table.get("columns"), None)
         sub = {"base_key": base_key, "time": time, "shape": shape, "unit": unit, "overlapping_groups": overlapping_groups}
-        return self._finish(status, answer, main_table, sub, parts, dq_log, supporting_tables, assumptions)
+        errors += invariants.check(self, sub, dq, q["sql"], cols, rows, self.question, all_rows=all_rows)
+        tables, sqls, more = self._supporting(supporting_tables)
+        errors += more
+        if errors:
+            return {"ok": False, "errors": errors[:12]}
+        self.pending = {"status": status, "tables": [{"columns": cols, "rows": rows}] + tables,
+                        "sql": [sql] + sqls, "assumptions": [a.strip() for a in assumptions]}
+        shown = [{"columns": t["columns"], "rows": t["rows"][:DISPLAY_ROWS]} for t in self.pending["tables"]]
+        return {"ok": True, "tables": shown, "assumptions": self.pending["assumptions"],
+                "next": "Analysis accepted. Now write the answer from these tables and assumptions with write_answer."}
+
+    def write_answer(self, answer) -> dict:
+        if not self.pending:
+            return {"ok": False, "errors": ["no accepted analysis yet: call submit_analysis first"]}
+        if not isinstance(answer, str) or not answer.strip():
+            return {"ok": False, "errors": ["answer must be a non-empty string"]}
+        p = self.pending
+        figures = unreported(answer, p["tables"], self.question)
+        if figures:
+            return {"ok": False, "errors": [f"figures in the answer that are in no table: {figures[:10]}. Use only "
+                                            "numbers from the tables returned by submit_analysis"]}
+        self.final = {"status": p["status"], "answer": answer.strip(), "tables": p["tables"],
+                      "sql": [self._readable(s) for s in p["sql"]], "assumptions": p["assumptions"]}
+        return {"ok": True, "message": "answer accepted"}
 
     def submit_no_answer(self, status, answer, supporting_tables=None, assumptions=None) -> dict:
         if status not in ("clarify", "declined", "unanswerable"):
             return {"ok": False, "errors": ["submit_no_answer takes status clarify, declined or unanswerable; an answer with "
-                                            "figures goes through submit_answer"]}
-        return self._finish(status, answer, None, None, None, None, supporting_tables, assumptions)
-
-    def _hint(self, missing):
-        ok = [qid for qid, q in self.queries.items() if q["ok"]]
-        if "main_table" in missing and ok:
-            return f"; your last successful query is {ok[-1]}: main_table = {{\"query_id\": \"{ok[-1]}\"}}"
-        if "base_key" in missing and ok:
-            return f"; columns of your last successful query {ok[-1]}: {self.queries[ok[-1]]['columns']}"
-        return ""
-
-    def _finish(self, status, answer, main_table, sub, parts, dq_log, supporting_tables, assumptions) -> dict:
+                                            "figures goes through submit_analysis and write_answer"]}
         if not isinstance(answer, str) or not answer.strip():
             return {"ok": False, "errors": ["answer must be a non-empty string"]}
-        errors, tables, sqls = [], [], []
-        dq = {e["finding_id"]: e for e in dq_log or [] if isinstance(e, dict) and e.get("finding_id")}
-        if main_table:
-            qid = main_table.get("query_id")
-            q = self.queries.get(qid)
-            if not q or not q["ok"]:
-                return {"ok": False, "errors": [f"main_table.query_id {qid!r} is not a successful query"]}
-            cols, rows, sql = self._select(q, main_table.get("columns"), main_table.get("limit"))
-            if isinstance(cols, str):
-                return {"ok": False, "errors": [cols]}
-            _, all_rows, _ = self._select(q, main_table.get("columns"), None)
-            errors += invariants.check(self, sub, dq, q["sql"], cols, rows, self.question, all_rows=all_rows)
-            tables.append({"columns": cols, "rows": rows})
-            sqls.append(sql)
+        assumptions = [] if assumptions is None else assumptions
+        errors = self._check_assumptions(assumptions)
+        tables, sqls, more = self._supporting(supporting_tables)
+        errors += more
+        figures = unreported(answer, tables, self.question)
+        if figures:
+            errors.append(f"figures in the answer that are in no table: {figures[:10]}. Put them in a supporting table, "
+                          "or leave them out of the answer")
+        if errors:
+            return {"ok": False, "errors": errors[:12]}
+        self.final = {"status": status, "answer": answer.strip(), "tables": tables,
+                      "sql": [self._readable(s) for s in sqls], "assumptions": [a.strip() for a in assumptions]}
+        return {"ok": True, "message": "answer accepted"}
+
+    @staticmethod
+    def _check_assumptions(assumptions):
+        if not isinstance(assumptions, list) or not all(isinstance(a, str) and a.strip() for a in assumptions):
+            return ["assumptions must be a list of sentences, e.g. [\"Claim amount = net amount in SGD.\"]"]
+        return []
+
+    def _supporting(self, supporting_tables):
+        tables, sqls, errors = [], [], []
         for i, t in enumerate(supporting_tables or []):
             q = self.queries.get((t or {}).get("query_id"))
             if not q or not q["ok"]:
@@ -299,28 +339,17 @@ class Toolbox:
                 continue
             tables.append({"columns": q["columns"], "rows": q["rows"]})
             sqls.append(q["sql"])
-        unreported_figures = unreported(answer, tables, self.question)
-        if unreported_figures:
-            errors.append(f"figures in the answer text that are in no table: {unreported_figures[:10]}. Every figure you "
-                          "report goes in tables: add them to main_table or a supporting table, or leave them out of the text")
-        if errors:
-            return {"ok": False, "errors": errors[:12]}
+        return tables, sqls, errors
 
-        generated = []
-        for p in parts or []:
-            if p.get("source") in ("convention", "assumed", "ambiguous"):
-                generated.append(f"{str(p.get('part', '')).capitalize()}: {p.get('value')}"
-                                 + (f" ({p['note']})" if p.get("note") else "")
-                                 + ("" if p["source"] == "convention" else f" [{p['source']}]"))
-        for e in dq.values():
-            if e.get("treatment") in ("applied", "excluded"):
-                text = (e.get("disclosure") or "").strip() or (e.get("how") or "").strip()
-                if text:
-                    generated.append(text)
-        self.final = {"status": status, "answer": answer.strip(), "tables": tables,
-                      "sql": [self._readable(s) for s in sqls],
-                      "assumptions": list(dict.fromkeys(generated + [a for a in (assumptions or []) if isinstance(a, str)]))}
-        return {"ok": True, "message": "answer accepted"}
+    def _hint(self, missing):
+        ok = [qid for qid, q in self.queries.items() if q["ok"]]
+        if "main_table" in missing and ok:
+            return f"; your last successful query is {ok[-1]}: main_table = {{\"query_id\": \"{ok[-1]}\"}}"
+        if "base_key" in missing and ok:
+            return f"; columns of your last successful query {ok[-1]}: {self.queries[ok[-1]]['columns']}"
+        if "time" in missing:
+            return "; take it from resolve_period (kind='all_time' when the question gives no window)"
+        return ""
 
     # ---- helpers ----------------------------------------------------------------------------------------------------
     @staticmethod

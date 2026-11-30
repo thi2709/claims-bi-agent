@@ -11,7 +11,7 @@ def system_prompt() -> str:
 def user_message(question: str, as_of: str) -> str:
     return (f"As-of date (today): {as_of}\n"
             f"Question: {question}\n\n"
-            "Work through the analyst workflow with the tools, then finish with submit_answer or submit_no_answer.")
+            "Work through the analyst workflow with the tools, then finish: submit_analysis then write_answer, or submit_no_answer.")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""The one SQL entry point. The agent's run_sql tool and run_sql.py both call execute_sql."""
+"""The one SQL entry point: the agent's run_sql tool and run_sql.py both run queries through Session.execute."""
 import threading
 
 from core import db, guard
@@ -30,15 +30,3 @@ class Session:
             timer.cancel()
         truncated = len(rows) > MAX_ROWS
         return {"columns": columns, "rows": [list(r) for r in rows[:MAX_ROWS]], "truncated": truncated}
-
-
-_default = None
-
-
-def execute_sql(sql: str, session: Session = None) -> dict:
-    global _default
-    if session is None:
-        if _default is None:
-            _default = Session()
-        session = _default
-    return session.execute(sql)

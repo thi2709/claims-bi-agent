@@ -64,7 +64,6 @@ def scan(sql: str, schema: dict) -> dict:
                         t = _resolve(src) if src is not None else None
                         if t in schema and c.name.lower() in schema[t]:
                             refs.append((t, c.name.lower()))
-                joined = j.this
                 joins.append({"inner": inner, "cross": kind == "CROSS", "refs": refs,
                               "sql": j.sql(dialect="duckdb")[:160]})
     return {"columns": cols, "joins": joins, "tables": tables, "tree": tree}

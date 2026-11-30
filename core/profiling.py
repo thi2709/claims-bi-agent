@@ -12,7 +12,7 @@ Each finding has:
 Findings that are fully explained by another finding (e.g. timestamps after the as-of date that only occur in rows
 loaded after it) are not reported: only residual problems are.
 """
-from core.dictionary import REFERENCES, TABLES, column_meta
+from core.dictionary import TABLES, column_meta
 
 
 def q(name):
@@ -35,8 +35,11 @@ TREAT = {
     "exact_duplicates": "keep one copy of identical rows",
     "versions": "keep the latest version per key as of the as-of date (rows loaded after it are ignored)",
     "conflicting_duplicates": "same key with different content and no version column: disclose; clarify if it changes the answer",
-    "entity_duplicates": "the same real-world entity under several keys: map every key to one representative "
-                         "(e.g. the lowest key in the group, using the grouping rule given) before counting, grouping or ranking",
+    "entity_duplicates": "the same real-world entity under several keys: when the answer counts, groups or ranks this "
+                         "entity, use the mapping in the evidence (built from the grouping rule) as shown there; otherwise "
+                         "it does not change the answer (not_applicable)",
+    "label_families": "report at the level the data defines (the stored code), labelled with its full description; "
+                      "combine a family (with the mapping in the evidence) only if the question asks for it",
     "homonyms": "identical or similar names with different attributes are probably different entities: keep them separate",
     "unmatched": "LEFT JOIN and label unmatched rows 'Unknown' (never drop them silently)",
     "fanout": "make the target unique on the join key (deduplicate or aggregate) BEFORE joining, or count DISTINCT",
@@ -142,6 +145,7 @@ def audit_table(con, table: str, as_of: str, F: Findings) -> dict:
     keycols = _cols_of_type(table, actual, "key")
     if len(keycols) == 1:
         found += _entity_duplicates(con, table, keycols[0], actual, F, out)
+        found += _label_families(con, table, keycols[0], actual, F)
 
     # columns
     for col, dtype in actual.items():
@@ -165,6 +169,23 @@ def _unique(fs):
 
 def _public(f):
     return {k: v for k, v in f.items() if not k.startswith("_") and v is not None}
+
+
+def _mapping(table, key, group_sql):
+    """Ready SQL from the grouping rule: every original key with its representative (the lowest key of its group;
+    itself when it has no duplicate). The agent uses it as given, so the merge is the same on every run and no key is
+    dropped. group_sql returns (k, rep) for the duplicate groups, with k the grouping expression `_k`."""
+    rep = f"representative_{key}"
+    sql = (f"SELECT t.{q(key)}, coalesce(g.rep, t.{q(key)}) AS {rep} FROM (SELECT *, {{k}} AS _k FROM {q(table)}) t "
+           f"LEFT JOIN ({group_sql}) g ON g.k = t._k")
+    use = (f"Add it as a CTE, join the rows that refer to {table} on the original {key} (compare as text if the types "
+           f"differ), then count, group or rank by {rep}. Every original {key} stays in the mapping, so no row loses its match.")
+    return sql, use
+
+
+def _map_evidence(table, key, k_expr, group_sql):
+    sql, use = _mapping(table, key, group_sql)
+    return {"mapping_sql": sql.replace("{k}", k_expr), "how_to_use": use}
 
 
 def _entity_duplicates(con, table, key, actual, F, out):
@@ -191,7 +212,10 @@ def _entity_duplicates(con, table, key, actual, F, out):
                             f"their {nm}s differ only by case/punctuation and all other attributes are identical",
                             n_extra, scope="table",
                             evidence={"grouping_rule": rule,
-                                      "groups": [{key + "s": g[0], nm + "s": g[1]} for g in strong[:25]]}))
+                                      "groups": [{key + "s": g[0], nm + "s": g[1]} for g in strong[:25]],
+                                      **_map_evidence(table, key, nk, f"SELECT {nk} AS k, min({q(key)}) AS rep FROM {q(table)} "
+                                                      f"WHERE {nk} IS NOT NULL GROUP BY 1 HAVING count(DISTINCT {q(key)}) > 1 "
+                                                      f"AND count(DISTINCT {q(nm)}) > 1 AND {same_attrs}")}))
         if weak:
             fs.append(F.add(table, [key, nm], "consistency", "homonyms",
                             f"{len(weak)} {nm}s are shared by several {key}s whose attributes differ: probably different entities",
@@ -205,7 +229,25 @@ def _entity_duplicates(con, table, key, actual, F, out):
             fs.append(F.add(table, [key], "consistency", "entity_duplicates",
                             f"{len(groups)} groups of different {key}s have exactly the same content in every other column",
                             len(groups), scope="table",
-                            evidence={"grouping_rule": f"identical {', '.join(attrs)}", "groups": [g[0] for g in groups[:25]]}))
+                            evidence={"grouping_rule": f"identical {', '.join(attrs)}", "groups": [g[0] for g in groups[:25]],
+                                      **_map_evidence(table, key, f"({cols})", f"SELECT ({cols}) AS k, min({q(key)}) AS rep "
+                                                      f"FROM {q(table)} GROUP BY 1 HAVING count(DISTINCT {q(key)}) > 1")}))
+    return fs
+
+
+def _label_families(con, table, key, actual, F):
+    """Codes whose descriptions are the same apart from a trailing numbered qualifier ('X - variant 3'): two levels to
+    report at. Description columns of code tables only; entity names ('Clinic 1', 'Clinic 2') are different things."""
+    fs = []
+    for col in [c for c in actual if column_meta(table, c).get("meaning") == "description"]:
+        fam = f"trim(regexp_replace(CAST({q(col)} AS VARCHAR), '[ (,-]+[A-Za-z]*[ ]*[0-9]+[)]?[ ]*$', ''))"
+        n = _one(con, f"SELECT count(*) FROM (SELECT lower({fam}) FROM {q(table)} GROUP BY 1 "
+                      f"HAVING count(DISTINCT lower({q(col)})) > 1)")[0]
+        if n:
+            fs.append(F.add(table, [col], "consistency", "label_families",
+                            f"{n} families of {key}s share a {col} apart from a trailing number (e.g. '... - variant 2'): "
+                            f"the data can be reported per {key} or per family", n, scope="column",
+                            evidence={"family_mapping_sql": f"SELECT {q(key)}, {fam} AS family FROM {q(table)}"}))
     return fs
 
 
@@ -224,7 +266,6 @@ def _column(con, table, col, dtype, n, as_of, F, actual):
         info["values"] = [[v, k] for v, k in _all(con, f"SELECT {c}, count(*) FROM {q(table)} GROUP BY 1 ORDER BY 2 DESC LIMIT 12")]
     fs = []
     loads = _cols_of_type(table, actual, "load_timestamp")
-    events = _cols_of_type(table, actual, "event_date")
 
     # completeness
     if nulls and not m.get("nullable") and st != "ref":
@@ -386,14 +427,3 @@ def check_relationship(con, from_table, from_col, to_table, to_col, as_of, F, lo
     res["findings"] = [_public(f) for f in fs if f["level"] == "decide"]
     res["_ids"] = [f["id"] for f in fs]
     return res
-
-
-def intended_references(tables):
-    """Intended relationships whose both ends are among the given tables."""
-    ts = set(tables)
-    out = []
-    for a, b in REFERENCES:
-        (ft, fc), (tt, tc) = a.split("."), b.split(".")
-        if ft in ts and tt in ts:
-            out.append((ft, fc, tt, tc))
-    return out

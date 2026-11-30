@@ -1,7 +1,7 @@
 """Brief section 7.1: every figure reported goes in `tables`. A number in the answer text must appear in one of the
 answer's tables (main or supporting), at the precision written, or inside one of their labels (e.g. 'Clinic 1').
 
-Not figures: dates and years, list numbering, the N of "top N", window lengths ("12 months"), and numbers that are
+Not figures: dates (ISO or written with a month name, e.g. "30 November 2026", "1-31 October") and years, list numbering, the N of "top N", window lengths ("12 months"), and numbers that are
 already in the question.
 """
 import re
@@ -9,6 +9,10 @@ import re
 from core.compare import num
 
 _DATE = re.compile(r"\d{4}-\d{2}(?:-\d{2})?(?:[T ][\d:]+)?")
+_MONTH = (r"(?:january|february|march|april|may|june|july|august|september|october|november|december"
+          r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?")
+_DAYS = r"\d{1,2}(?:st|nd|rd|th)?(?:\s*(?:-|\u2013|to)\s*\d{1,2}(?:st|nd|rd|th)?)?(?![\d.,]?\d)"
+_WRITTEN_DATE = re.compile(rf"\b{_DAYS}\s+{_MONTH}\b|\b{_MONTH}\s+{_DAYS}", re.I)
 _SKIP = [re.compile(p, re.I) for p in (
     r"(?m)^\s*\d+[.)]\s",
     r"\btop\s+\d+\b",
@@ -21,7 +25,7 @@ _NUM = re.compile(r"(?<![\w.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\w)|(?<![\w.,])-?
 
 
 def text_figures(text: str, question: str = "") -> list:
-    t = _DATE.sub(" ", text or "")
+    t = _WRITTEN_DATE.sub(" ", _DATE.sub(" ", text or ""))
     for p in _SKIP:
         t = p.sub(" ", t)
     asked = {m.group().replace(",", "") for m in _NUM.finditer(question or "")}

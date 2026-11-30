@@ -23,3 +23,9 @@ eval/run_with_claude_code.py
 dev/
 docs/
 archive/
+
+# development tests and test data builder (not required by the brief)
+eval/make_variant_db.py
+tests/
+pytest.ini
+requirements-dev.txt
